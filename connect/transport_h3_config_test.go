@@ -4,7 +4,7 @@ package connect
 import (
 	"testing"
 
-	quic "github.com/quic-go/quic-go"
+	quic "github.com/urnetwork/quic-go"
 	clientconnect "github.com/urnetwork/connect"
 )
 

@@ -1020,7 +1020,7 @@ func CreateContract(
 	}
 
 	originFence := &contractOriginFence{}
-	contractId, transferByteCount, priority, streamId, expirationTime, err := nextContract(context.WithValue(ctx, contractOriginFenceKey{}, originFence), clientId, createContract, companion, provideMode, contractManagerSettings)
+	contractId, transferByteCount, _, streamId, expirationTime, err := nextContract(context.WithValue(ctx, contractOriginFenceKey{}, originFence), clientId, createContract, companion, provideMode, contractManagerSettings)
 	// server.Logger().Printf("CONTROL CREATE CONTRACT TRANSFER BYTE COUNT %d %d %d\n", model.ByteCount(createContract.TransferByteCount), transferByteCount, uint64(transferByteCount))
 
 	if err != nil {
@@ -1072,7 +1072,6 @@ func CreateContract(
 		TransferByteCount:                        uint64(transferByteCount),
 		SourceId:                                 clientId.Bytes(),
 		DestinationId:                            destinationId.Bytes(),
-		Priority:                                 &priority,
 		ExpirationTimeUnixMilli:                  &expirationTimeUnixMilli,
 		ProvideTlsCertificate:                    provideTlsCertificate,
 		DestinationClientPublicKey:               destinationClientPublicKey,

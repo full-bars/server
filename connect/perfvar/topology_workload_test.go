@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	quic "github.com/quic-go/quic-go"
+	quic "github.com/urnetwork/quic-go"
 	clientconnect "github.com/urnetwork/connect"
 	"github.com/urnetwork/server"
 )

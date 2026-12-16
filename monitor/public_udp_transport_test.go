@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/quic-go"
+	"github.com/urnetwork/quic-go"
 	connectcore "github.com/urnetwork/connect"
 )
 
