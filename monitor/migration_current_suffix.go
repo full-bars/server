@@ -1266,6 +1266,9 @@ var migrationCurrentSuffixContracts = migrationCatalogValue(func() []snMainnetMi
 		// the Embed terms acceptance without an address, versioned by its
 		// position
 		[]snMainnetMigrationContract{embedTermsAcceptanceAddressMigrationContract()},
+		// the usage archive's capture leaves no copy of a zero-byte snapshot,
+		// versioned by its position
+		[]snMainnetMigrationContract{providerUsageArchiveZeroByteSkipMigrationContract()},
 	))
 })
 

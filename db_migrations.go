@@ -12440,6 +12440,15 @@ var migrations = []any{
 	// acceptance, under a five-second lock bound. Apply before, or with, the
 	// api that stops sending it; the nightly's migrate does.
 	newSqlMigration(embedTermsAcceptanceAddressSchemaSql),
+
+	// The usage archive's capture keeps only snapshots that can credit: a
+	// settled contract whose snapshot is exactly zero-byte, with no expiry, no
+	// exclusion and no provider-work reservation, leaves no copy when it is
+	// deleted (db_provider_usage_archive.go; owner 2026-12-17, zero-usage
+	// contracts are dropped at close). CREATE OR REPLACE FUNCTION under the
+	// same name: no table is locked or rewritten, and the trigger on
+	// transfer_contract and its partitions keeps calling it.
+	newSqlMigration(providerUsageArchiveZeroByteSkipSql),
 }
 
 // The deleted_network backfill (the migration above): every network an App
