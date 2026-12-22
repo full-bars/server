@@ -668,22 +668,33 @@ type ExchangeSettings struct {
 	// migration or eviction: its redial, the announce delay and the first
 	// sync (~2-3 min)
 	DrainExcuseRedialTimeout time.Duration
-	// the shortest window over which migrate times are jittered across the
+	// the shortest window over which migrate times are spread across the
 	// drained clients; the straggler sweep starts after the window
 	DrainMigrateWindow time.Duration
-	// the most migrations a second a draining process schedules on average.
-	// A process with more residents than DrainMigrateWindow holds at this
-	// rate jitters them over a longer window, up to DrainMigrateMaxWindow.
-	// Each migration is a reconnect elsewhere, whose admission and contracts
-	// write to the database: on 2026-12-15 one block's clients migrating
-	// within two minutes held the api's p95 at 5 s for about three minutes
+	// the most migrations a second a draining process schedules, in any
+	// stretch of its window. A process with more residents than
+	// DrainMigrateWindow holds at this rate spreads them over a longer
+	// window, as long as they need, bounded only by the drain's own deadline
+	// (drainPacingFor). Each migration is a reconnect elsewhere, whose
+	// admission and contracts write to the database: on 2026-12-15 one
+	// block's clients migrating within two minutes held the api's p95 at 5 s
+	// for about three minutes, and on 2026-12-21, with the window capped at
+	// 4 min 30 s, a block of 146k clients (22-34k a process) for about six
 	DrainMigratePerSecond int
-	// the longest window over which migrate times are jittered. A client
-	// waits at most five minutes for a scheduled migration (connect
+	// the longest a migrate time lies after its frame's send. A client waits
+	// at most five minutes for a scheduled migration (connect
 	// MigrateMaxScheduleDelay, in the multi-client and the provider paths),
-	// counted from the frame's arrival. This stays under that, with room for
-	// the broadcast and clock skew, so no client cuts its wait short
-	DrainMigrateMaxWindow time.Duration
+	// counted from the frame's arrival, and migrates then. This stays under
+	// that, with room for the send and clock skew, so no client cuts its wait
+	// short: a frame whose migrate time is further out is sent later, as its
+	// migrate time approaches. A client only waits out the lead, so it is
+	// short: a frame already sent keeps its migrate time, and a drain's pause
+	// on the fleet's pool acquire wait (DrainDbWaitPauseThreshold) holds back
+	// reconnects only from this long after it starts. On 2026-12-21 a
+	// database stall lasted about five minutes, and a lead of 4 min 30 s
+	// would have let almost all of its reconnects land. It leaves room for a
+	// frame's budget past its send time (DrainMigrateBroadcastTimeout)
+	DrainMigrateMaxScheduleDelay time.Duration
 	// bound on enqueueing one migrate frame during the broadcast, so a
 	// wedged client cannot stall the drain
 	DrainMigrateSendTimeout time.Duration
@@ -691,13 +702,37 @@ type ExchangeSettings struct {
 	// DrainMigrateBroadcastTimeout this prevents a large or wedged resident
 	// population from serially consuming the whole migration window.
 	DrainMigrateFanout int
-	// aggregate wall-clock bound for the migrate broadcast. Residents that
-	// cannot be attempted inside this budget fall through to the straggler
-	// sweep instead of delaying every successfully notified client.
+	// how late after its send time a resident's migrate frame may still be
+	// attempted. A resident whose frame cannot be attempted inside this
+	// budget falls through to the straggler sweep instead of delaying every
+	// later frame.
 	DrainMigrateBroadcastTimeout time.Duration
 	// target duration for the straggler sweep; the per-resident pace adapts
 	// to the remaining count within this budget, capped by `DrainOneTimeout`
 	DrainStragglerSweepTimeout time.Duration
+	// Back-pressure on a drain's broadcast (broadcastResidentMigrates). Each
+	// migration is a reconnect elsewhere whose admission and contracts write
+	// to the database, on top of whatever the database already carries: on
+	// 2026-12-21 two blocks drained onto a database at 0.85-0.90 CPU busy and
+	// held the api's p95 at 2-5 s for about five minutes each. While the
+	// fleet's Postgres pool acquire wait (the median of the waits the connect
+	// processes that are not draining publish in the load table,
+	// drainFleetPoolAcquireWait) is above this, the drain sends no migrate
+	// frames, and every migrate time still to send moves later by the pause,
+	// so the drain resumes at its pace rather than catching up. The draining
+	// process's own pool cannot tell: it empties as its residents leave (it
+	// read 0-22 ms on 2026-12-21 while the other processes read 100-460 ms).
+	// A reading that cannot be made does not pause. Non-positive disables the
+	// pause.
+	DrainDbWaitPauseThreshold time.Duration
+	// how often a drain reads the fleet's pool acquire wait while it sends
+	// its frames or pauses
+	DrainDbWaitReadInterval time.Duration
+	// the most a drain's broadcast pauses in all. The pauses never take the
+	// migrate window past the drain's own bound (drainPacingFor), and the
+	// drain's excuses outlive the longest window they may make. Bounded so a
+	// connect roll that waits for each block's drain is not held for long
+	DrainDbWaitMaxPause time.Duration
 	// Replaces the Redis write of a drain excuse marker (markClientDrained)
 	// in tests. Nil in production.
 	drainExcuseWriteForTest func(clientId server.Id, residentId server.Id, ttl time.Duration)
@@ -839,11 +874,14 @@ func DefaultExchangeSettingsWithBufferSize(bufferSize int) *ExchangeSettings {
 		DrainExcuseRedialTimeout:     3 * time.Minute,
 		DrainMigrateWindow:           2 * time.Minute,
 		DrainMigratePerSecond:        40,
-		DrainMigrateMaxWindow:        4*time.Minute + 30*time.Second,
+		DrainMigrateMaxScheduleDelay: 30 * time.Second,
 		DrainMigrateSendTimeout:      1 * time.Second,
 		DrainMigrateFanout:           64,
 		DrainMigrateBroadcastTimeout: 10 * time.Second,
 		DrainStragglerSweepTimeout:   2 * time.Minute,
+		DrainDbWaitPauseThreshold:    50 * time.Millisecond,
+		DrainDbWaitReadInterval:      5 * time.Second,
+		DrainDbWaitMaxPause:          15 * time.Minute,
 
 		ContractManagerCheckTimeout: 30 * time.Second,
 
@@ -1036,6 +1074,9 @@ type Exchange struct {
 	// decides at drain time whether drains may send moves; nil allows
 	// (SetDrainMovesAllowed)
 	drainMovesAllowed func(context.Context) bool
+	// reads the fleet's pool acquire wait for a drain's back-pressure; nil
+	// never pauses (SetDrainFleetPoolAcquireWait)
+	drainFleetPoolAcquireWait func(context.Context) (time.Duration, bool)
 	// hears of each new local resident (SetResidentArrivalListener)
 	residentArrivalListener func(clientId server.Id, byIntent bool)
 	// client id -> accepted inbound exchange connections. An inbound exchange
@@ -2435,30 +2476,50 @@ func (self *Exchange) markClientDrained(clientId server.Id, residentId server.Id
 }
 
 // The pace of a drain of residentCount residents: the window its migrate times
-// are jittered over, and the ttl of its excuse markers.
+// are spread over, the longest that window may grow to while the drain pauses
+// on the fleet's pool acquire wait, and the ttl of its excuse markers.
 //
 // The window is DrainMigrateWindow, or as long as DrainMigratePerSecond needs
-// for the residents, up to DrainMigrateMaxWindow, so a large process's clients
-// reconnect at a bounded rate rather than all within the shortest window.
-// Each reconnect lands its admission and contracts on the database; on
-// 2026-12-15 a block of about 65k clients migrating within two minutes held
-// the api's p95 at 5 s for about three minutes.
+// for the residents, so a large process's clients reconnect at a bounded rate
+// rather than all within a fixed window. Each reconnect lands its admission
+// and contracts on the database. On 2026-12-15 a block of about 65k clients
+// migrating within two minutes held the api's p95 at 5 s for about three
+// minutes. On 2026-12-21 the window was still capped at 4 min 30 s, under the
+// clients' five-minute cap on a scheduled migration, so a block of 146k
+// clients (22-34k a process, about 90 a second each) did the same for about
+// six minutes. The clients' cap now bounds only how far ahead of its migrate
+// time a frame is sent (DrainMigrateMaxScheduleDelay,
+// broadcastResidentMigrates), not the window.
+//
+// The window ends before the drain's own deadline (DrainAllTimeout, which
+// warp's graceful stop matches) leaves room for the last drain move's
+// deadline and the straggler sweep: past that a process too large for the
+// pace migrates faster rather than drain past its deadline.
+//
+// While the fleet's pool acquire wait is high the broadcast pauses, and the
+// window grows by the pause (DrainDbWaitPauseThreshold), by at most
+// DrainDbWaitMaxPause and never past that same bound.
 //
 // The excuses are written before the broadcast, so they must outlive the
 // drain's last eviction by the redial, the announce and the first sync
 // (DrainExcuseRedialTimeout); otherwise a client migrated late in a long
 // window, or swept at the end, reconnects unexcused. The last eviction comes
-// after the migrate window, the last drain move's deadline
+// after the longest migrate window, the last drain move's deadline
 // (MoveCompulsoryTimeout past its migrate time) and the straggler sweep.
-func (self *Exchange) drainPacingFor(residentCount int) (migrateWindow time.Duration, excuseTtl time.Duration) {
+func (self *Exchange) drainPacingFor(residentCount int) (migrateWindow time.Duration, latestWindow time.Duration, excuseTtl time.Duration) {
 	migrateWindow = self.settings.DrainMigrateWindow
+	maxWindow := self.settings.DrainAllTimeout - max(self.settings.MoveCompulsoryTimeout, 0) - self.settings.DrainStragglerSweepTimeout
 	if perSecond := self.settings.DrainMigratePerSecond; 0 < perSecond && 0 < residentCount {
 		paced := time.Duration(residentCount) * time.Second / time.Duration(perSecond)
 		if migrateWindow < paced {
-			migrateWindow = max(min(paced, self.settings.DrainMigrateMaxWindow), self.settings.DrainMigrateWindow)
+			migrateWindow = max(min(paced, maxWindow), self.settings.DrainMigrateWindow)
 		}
 	}
-	lastEviction := migrateWindow + max(self.settings.MoveCompulsoryTimeout, 0) + self.settings.DrainStragglerSweepTimeout
+	latestWindow = migrateWindow
+	if self.drainDbWaitEnabled() {
+		latestWindow = max(migrateWindow, min(migrateWindow+max(self.settings.DrainDbWaitMaxPause, 0), maxWindow))
+	}
+	lastEviction := latestWindow + max(self.settings.MoveCompulsoryTimeout, 0) + self.settings.DrainStragglerSweepTimeout
 	excuseTtl = max(
 		self.settings.DrainExcuseTtl,
 		lastEviction+self.settings.DrainExcuseRedialTimeout,
@@ -2468,10 +2529,10 @@ func (self *Exchange) drainPacingFor(residentCount int) (migrateWindow time.Dura
 
 // Marks and excuses every client a drain starts with, before the broadcast,
 // with excuses that outlive the drain's own pace (drainPacingFor): its
-// migrate window, which broadcastResidentMigrates sets for the same
+// longest migrate window, which broadcastResidentMigrates sets for the same
 // residents, and its straggler sweep.
 func (self *Exchange) markDrainStart(residents []*Resident, connectionOnlyClientIds []server.Id) {
-	_, excuseTtl := self.drainPacingFor(len(residents))
+	_, _, excuseTtl := self.drainPacingFor(len(residents))
 	self.drainExcuseTtl.Store(int64(excuseTtl))
 	for _, resident := range residents {
 		self.markDrained(resident)
@@ -2517,38 +2578,87 @@ func (self *Exchange) sendResidentMigrate(
 	return false
 }
 
-// broadcastResidentMigrates sends one migrate (or move) per resident with
-// migrate times jittered across the drain's migrate window (drainPacingFor:
-// `DrainMigrateWindow`, longer for many residents). Bounded fanout and an
-// aggregate broadcast deadline prevent a large number of wedged send queues
-// from serially consuming the migration window; residents that cannot be
-// attempted inside the budget fall through to the straggler sweep. send
-// reports whether the client was sent a frame. Returns the attempted count,
-// the clients sent a frame, and the end of the migrate window (bounded by the
-// drain deadline).
+// broadcastResidentMigrates sends one migrate (or move) per resident, paced
+// across the drain's migrate window (drainPacingFor: `DrainMigrateWindow`, or
+// as long as `DrainMigratePerSecond` needs for the residents).
+//
+// The residents take the window's slots in a random order, one slot each of
+// window/residents, with the migrate time jittered within its slot. So no
+// stretch of the window holds more migrate times than the pace allows, plus
+// one, however many residents the process holds. A client waits at most five
+// minutes for a scheduled migration and then migrates (connect
+// MigrateMaxScheduleDelay), so a frame is sent no earlier than
+// `DrainMigrateMaxScheduleDelay` before its migrate time: the first frames go
+// out at once, the rest as their migrate times approach, and a long window
+// streams its frames at the drain's pace.
+//
+// Back-pressure: before each frame the drain reads the fleet's Postgres pool
+// acquire wait (DrainDbWaitPauseThreshold, at most every
+// DrainDbWaitReadInterval). While it is above the threshold the drain sends no
+// frame, and when it falls every migrate time still to send moves later by
+// the pause, so the frames resume at the drain's pace with no catch-up. The
+// pauses add at most DrainDbWaitMaxPause to the window and never take it past
+// the drain's own bound (drainPacingFor); once they would, the drain goes on
+// at its pace whatever the wait. Frames already sent keep their migrate
+// times, so a pause holds back the reconnects from
+// DrainMigrateMaxScheduleDelay after it starts.
+//
+// Bounded fanout and a per-frame budget (`DrainMigrateBroadcastTimeout` past
+// the frame's send time) prevent a large number of wedged send queues from
+// delaying later frames; a resident whose frame cannot be attempted inside its
+// budget falls through to the straggler sweep. send reports whether the client
+// was sent a frame; it runs on the fanout's goroutines. Returns when every
+// frame was attempted or given up, or the exchange ends: the attempted count,
+// the clients sent a frame, and the end of the migrate window, the pauses
+// included (bounded by the drain deadline).
 func (self *Exchange) broadcastResidentMigrates(
 	residents []*Resident,
 	drainEndTime time.Time,
 	send func(resident *Resident, migrateTime time.Time, sendTimeout time.Duration) bool,
 ) (int, map[server.Id]struct{}, time.Time) {
 	startTime := time.Now()
-	migrateWindow, _ := self.drainPacingFor(len(residents))
+	migrateWindow, latestWindow, _ := self.drainPacingFor(len(residents))
 	migrateEndTime := startTime.Add(migrateWindow)
 	if drainEndTime.Before(migrateEndTime) {
 		migrateEndTime = drainEndTime
 	}
+	// the latest the window may end after its pauses
+	latestEndTime := startTime.Add(latestWindow)
+	if drainEndTime.Before(latestEndTime) {
+		latestEndTime = drainEndTime
+	}
 	sentClientIds := map[server.Id]struct{}{}
-	if len(residents) == 0 {
+	if len(residents) == 0 || !startTime.Before(migrateEndTime) {
 		return 0, sentClientIds, migrateEndTime
 	}
 
-	broadcastEndTime := startTime.Add(self.settings.DrainMigrateBroadcastTimeout)
-	if migrateEndTime.Before(broadcastEndTime) {
-		broadcastEndTime = migrateEndTime
+	// the fleet's pool acquire wait; nil when the drain does not pause
+	dbWait := self.newDrainDbWaitReader()
+	if dbWait != nil {
+		glog.Infof(
+			"[c]drain migrate pace: %d residents over %s, each frame at most %s ahead; pauses up to %s in all while the fleet's pool acquire wait is above %s\n",
+			len(residents),
+			migrateEndTime.Sub(startTime),
+			self.settings.DrainMigrateMaxScheduleDelay,
+			latestEndTime.Sub(migrateEndTime),
+			self.settings.DrainDbWaitPauseThreshold,
+		)
+	} else {
+		glog.Infof(
+			"[c]drain migrate pace: %d residents over %s, each frame at most %s ahead\n",
+			len(residents),
+			migrateEndTime.Sub(startTime),
+			self.settings.DrainMigrateMaxScheduleDelay,
+		)
 	}
-	if !startTime.Before(broadcastEndTime) {
-		return 0, sentClientIds, migrateEndTime
-	}
+
+	// the order the residents take the window's slots
+	residents = slices.Clone(residents)
+	rand.Shuffle(len(residents), func(i int, j int) {
+		residents[i], residents[j] = residents[j], residents[i]
+	})
+	slotDuration := migrateEndTime.Sub(startTime) / time.Duration(len(residents))
+	maxScheduleDelay := max(self.settings.DrainMigrateMaxScheduleDelay, 0)
 
 	fanout := self.settings.DrainMigrateFanout
 	if fanout < 1 {
@@ -2558,49 +2668,148 @@ func (self *Exchange) broadcastResidentMigrates(
 		fanout = len(residents)
 	}
 
+	type migrateJob struct {
+		resident    *Resident
+		migrateTime time.Time
+		// the frame is given up when it cannot be attempted by then
+		sendEndTime time.Time
+	}
 	type migrateResult struct {
 		clientId server.Id
 		sent     bool
 	}
-	jobs := make(chan *Resident)
+	jobs := make(chan migrateJob)
 	results := make(chan migrateResult, len(residents))
 	var workers sync.WaitGroup
 	for range fanout {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			for resident := range jobs {
-				remaining := time.Until(broadcastEndTime)
+			for job := range jobs {
+				remaining := time.Until(job.sendEndTime)
 				if remaining <= 0 {
-					results <- migrateResult{clientId: resident.clientId}
+					results <- migrateResult{clientId: job.resident.clientId}
 					continue
 				}
-				sendTimeout := self.settings.DrainMigrateSendTimeout
-				if remaining < sendTimeout {
-					sendTimeout = remaining
-				}
-				migrateTime := startTime
-				if jitterWindow := migrateEndTime.Sub(startTime); 0 < jitterWindow {
-					migrateTime = migrateTime.Add(time.Duration(rand.Int64N(int64(jitterWindow))))
-				}
+				sendTimeout := min(self.settings.DrainMigrateSendTimeout, remaining)
 				results <- migrateResult{
-					clientId: resident.clientId,
-					sent:     send(resident, migrateTime, sendTimeout),
+					clientId: job.resident.clientId,
+					sent:     send(job.resident, job.migrateTime, sendTimeout),
 				}
 			}
 		}()
 	}
 
+	// Pauses the broadcast while the fleet's pool acquire wait reads high, for
+	// at most pauseLimit. Returns how long it paused, and false when the
+	// exchange ended.
+	pause := func(pauseLimit time.Duration, sentCount int) (time.Duration, bool) {
+		pauseStartTime := time.Now()
+		wait, _ := dbWait.high(false)
+		glog.Infof(
+			"[c]drain migrate paused after %d of %d frames: the fleet's pool acquire wait %s is above %s (at most %s more)\n",
+			sentCount,
+			len(residents),
+			wait,
+			self.settings.DrainDbWaitPauseThreshold,
+			pauseLimit,
+		)
+		for {
+			remaining := pauseLimit - time.Since(pauseStartTime)
+			if remaining <= 0 {
+				glog.Infof(
+					"[c]drain migrate resumes at its pace after %s: the pauses reached the drain's bound, and the fleet's pool acquire wait is still %s\n",
+					pauseLimit,
+					wait,
+				)
+				return pauseLimit, true
+			}
+			select {
+			case <-self.ctx.Done():
+				return min(time.Since(pauseStartTime), pauseLimit), false
+			case <-time.After(min(self.settings.DrainDbWaitReadInterval, remaining)):
+			}
+			var high bool
+			wait, high = dbWait.high(true)
+			if !high {
+				paused := min(time.Since(pauseStartTime), pauseLimit)
+				glog.Infof(
+					"[c]drain migrate resumed after %s: the fleet's pool acquire wait is %s\n",
+					paused,
+					wait,
+				)
+				return paused, true
+			}
+		}
+	}
+
+	// how much later than first planned the migrate times still to send come,
+	// from the pauses so far
+	pausedDuration := time.Duration(0)
+	// no frame is sent before this: the window's start, then the end of the
+	// latest pause. A frame due earlier goes out at once, within its budget
+	// from then: frames due during a pause move later by it, but those the
+	// window's start sent at once would otherwise read as long overdue
+	sendFloorTime := startTime
 	attemptedCount := 0
 sendLoop:
-	for _, resident := range residents {
+	for i, resident := range residents {
+		// the resident's migrate time from the window's start, before pauses
+		offset := time.Duration(i) * slotDuration
+		if 0 < slotDuration {
+			offset += time.Duration(rand.Int64N(int64(slotDuration)))
+		}
+		var migrateTime time.Time
+		var sendTime time.Time
+		for {
+			migrateTime = startTime.Add(pausedDuration + offset)
+			sendTime = migrateTime.Add(-maxScheduleDelay)
+			if sendTime.Before(sendFloorTime) {
+				sendTime = sendFloorTime
+			}
+			if wait := time.Until(sendTime); 0 < wait {
+				select {
+				case <-self.ctx.Done():
+					break sendLoop
+				case <-time.After(wait):
+				}
+			}
+			// how much longer the window may still grow
+			pauseLimit := latestEndTime.Sub(migrateEndTime)
+			if dbWait == nil || pauseLimit <= 0 {
+				break
+			}
+			if _, high := dbWait.high(false); !high {
+				break
+			}
+			paused, ok := pause(pauseLimit, i)
+			// this frame and the rest move later by the pause
+			pausedDuration += paused
+			migrateEndTime = migrateEndTime.Add(paused)
+			sendFloorTime = time.Now()
+			if !ok {
+				break sendLoop
+			}
+		}
+		sendEndTime := sendTime.Add(self.settings.DrainMigrateBroadcastTimeout)
+		if migrateEndTime.Before(sendEndTime) {
+			sendEndTime = migrateEndTime
+		}
+		if !time.Now().Before(sendEndTime) {
+			// no budget left for this frame
+			continue
+		}
 		select {
-		case jobs <- resident:
+		case jobs <- migrateJob{
+			resident:    resident,
+			migrateTime: migrateTime,
+			sendEndTime: sendEndTime,
+		}:
 			attemptedCount += 1
 		case <-self.ctx.Done():
 			break sendLoop
-		case <-time.After(time.Until(broadcastEndTime)):
-			break sendLoop
+		case <-time.After(time.Until(sendEndTime)):
+			// the fanout is wedged past this frame's budget
 		}
 	}
 	close(jobs)
@@ -2615,46 +2824,96 @@ sendLoop:
 	return attemptedCount, sentClientIds, migrateEndTime
 }
 
-// migrateResidents broadcasts migrate frames (broadcastResidentMigrates), then
+// Counts the drain's residents still on this process: a local resident or a
+// client transport. Takes the state lock.
+func (self *Exchange) drainResidentsRemainingCount(residents []*Resident) int {
+	self.stateLock.Lock()
+	defer self.stateLock.Unlock()
+	n := 0
+	for _, resident := range residents {
+		if self.residents[resident.clientId] != nil || 0 < len(self.connections[resident.clientId]) {
+			n += 1
+		}
+	}
+	return n
+}
+
+// migrateResidents broadcasts migrate frames (broadcastResidentMigrates) and
 // waits for the clients to move themselves: a migrated client closes its old
 // transport once its replacement is up, so the wait watches the transports on
-// this process of the clients that actually received a migrate frame. Returns
-// when those transports are gone or the migrate window (bounded by the drain
-// deadline) elapses; whatever remains falls to the straggler sweep.
+// this process of the clients that actually received a migrate frame. The
+// broadcast streams its frames over a long window, so the wait runs beside it.
+// Returns once the broadcast ended and those transports are gone or the
+// migrate window (bounded by the drain deadline) elapsed; whatever remains
+// falls to the straggler sweep.
 func (self *Exchange) migrateResidents(residents []*Resident, drainEndTime time.Time) {
-	attemptedCount, sentClientIds, migrateEndTime := self.broadcastResidentMigrates(
-		residents,
-		drainEndTime,
-		self.sendResidentMigrate,
-	)
-	if len(sentClientIds) == 0 {
-		return
+	var sentLock sync.Mutex
+	// append only: the entries up to a snapshot's length stay as they are
+	sentResidents := []*Resident{}
+	var attemptedCount int
+	var migrateEndTime time.Time
+	broadcastDone := make(chan struct{})
+	go server.HandleError(func() {
+		defer close(broadcastDone)
+		attemptedCount, _, migrateEndTime = self.broadcastResidentMigrates(
+			residents,
+			drainEndTime,
+			func(resident *Resident, migrateTime time.Time, sendTimeout time.Duration) bool {
+				sent := self.sendResidentMigrate(resident, migrateTime, sendTimeout)
+				if sent {
+					sentLock.Lock()
+					defer sentLock.Unlock()
+					sentResidents = append(sentResidents, resident)
+				}
+				return sent
+			},
+		)
+	})
+	sentSnapshot := func() []*Resident {
+		sentLock.Lock()
+		defer sentLock.Unlock()
+		return sentResidents[:len(sentResidents):len(sentResidents)]
 	}
-	glog.Infof(
-		"[c]drain migrate broadcast to %d residents (%d/%d attempted)\n",
-		len(sentClientIds),
-		attemptedCount,
-		len(residents),
-	)
 
+	broadcasting := true
 	for {
-		if migrateEndTime.Before(time.Now()) {
+		if broadcasting {
+			select {
+			case <-broadcastDone:
+				broadcasting = false
+				sentCount := len(sentSnapshot())
+				if sentCount == 0 {
+					return
+				}
+				glog.Infof(
+					"[c]drain migrate broadcast to %d residents (%d/%d attempted)\n",
+					sentCount,
+					attemptedCount,
+					len(residents),
+				)
+			default:
+			}
+		}
+		if !broadcasting && migrateEndTime.Before(time.Now()) {
 			return
 		}
-		remainingCount := func() int {
-			self.stateLock.Lock()
-			defer self.stateLock.Unlock()
-			n := 0
-			for clientId := range sentClientIds {
-				if 0 < len(self.connections[clientId]) {
-					n += 1
+		drainResidentsRemainingGauge.Set(float64(self.drainResidentsRemainingCount(residents)))
+		if !broadcasting {
+			sent := sentSnapshot()
+			sentRemainingCount := func() int {
+				self.stateLock.Lock()
+				defer self.stateLock.Unlock()
+				n := 0
+				for _, resident := range sent {
+					if 0 < len(self.connections[resident.clientId]) {
+						n += 1
+					}
 				}
+				return n
+			}()
+			if sentRemainingCount == 0 {
+				return
 			}
-			return n
-		}()
-		drainResidentsRemainingGauge.Set(float64(remainingCount))
-		if remainingCount == 0 {
-			return
 		}
 		select {
 		case <-self.ctx.Done():
@@ -2682,11 +2941,12 @@ func (self *Exchange) drainClientCountLocked() int {
 //     exchange handshake for a resident that is not here is refused at once
 //  2. mark and excuse every current resident up front, so the reconnect is
 //     excused no matter when the client redials
-//  3. broadcast migrate frames with migrate times jittered over a window
-//     long enough for the residents at `DrainMigratePerSecond`, between
-//     `DrainMigrateWindow` and `DrainMigrateMaxWindow` (drainPacingFor), and
-//     wait for clients to move themselves (make-before-break, when
-//     coordination is on).
+//  3. send migrate frames with migrate times paced over a window long enough
+//     for the residents at `DrainMigratePerSecond`, at least
+//     `DrainMigrateWindow` and inside the drain's deadline (drainPacingFor),
+//     each frame no more than `DrainMigrateMaxScheduleDelay` ahead of its
+//     migrate time, and wait for clients to move themselves
+//     (make-before-break, when coordination is on).
 //     With drain moves on (EnableMove, EnableDrainMoves and the move control)
 //     the frames are compulsory moves to this host with intents, and the wait
 //     enforces each move's deadline (MOVE.md §5.6)
