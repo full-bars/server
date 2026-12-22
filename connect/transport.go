@@ -1954,11 +1954,6 @@ func (self *ConnectHandler) Connect(w http.ResponseWriter, r *http.Request) {
 	})
 	self.exchange.registerConnectionAuthorizationClose(connectionId, closeAuthorization)
 	defer self.exchange.unregisterConnection(clientId, connectionId)
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = session.RetireConnectionAuthority(ctx, clientId, connectionId)
-	}()
 	if self.settings.testingBeforeAuthorizationLease != nil {
 		self.settings.testingBeforeAuthorizationLease(handleCtx, byJwt)
 	}
@@ -1978,6 +1973,8 @@ func (self *ConnectHandler) Connect(w http.ResponseWriter, r *http.Request) {
 	if self.settings.testingAfterAuthorizationLease != nil {
 		self.settings.testingAfterAuthorizationLease(byJwt, lease)
 	}
+	// the lease publishes the connection's authority; its Close stops the
+	// renewals and then retires it (session.StartConnectionAuthorizationLease)
 	defer lease.Close()
 	if self.exchange.keyEventSubscriber != nil {
 		remove := self.exchange.keyEventSubscriber.AddSessionListener(byJwt.NetworkId, lease.Recheck, nil)
@@ -3098,12 +3095,9 @@ func (self *ConnectHandler) connectQuicWithCarrier(conn *quic.Conn, carrier Resi
 	if self.settings.testingAfterAuthorizationLease != nil {
 		self.settings.testingAfterAuthorizationLease(byJwt, lease)
 	}
+	// the lease publishes the connection's authority; its Close stops the
+	// renewals and then retires it (session.StartConnectionAuthorizationLease)
 	defer lease.Close()
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = session.RetireConnectionAuthority(ctx, clientId, connectionId)
-	}()
 	if self.exchange.keyEventSubscriber != nil {
 		remove := self.exchange.keyEventSubscriber.AddSessionListener(byJwt.NetworkId, lease.Recheck, nil)
 		defer remove()
