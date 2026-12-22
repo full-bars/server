@@ -12449,6 +12449,14 @@ var migrations = []any{
 	// same name: no table is locked or rewritten, and the trigger on
 	// transfer_contract and its partitions keeps calling it.
 	newSqlMigration(providerUsageArchiveZeroByteSkipSql),
+
+	// Network ban warnings (network_ban_warning_schema.go,
+	// model/network_ban_warning_model.go): one new empty table, created only
+	// when absent, under a five-second lock bound. Nothing existing is locked
+	// or rewritten, and the running release never reads it. Apply before
+	// deploying the api and proxy that read and write it; the nightly's
+	// migrate does.
+	newSqlMigration(networkBanWarningSchemaSql),
 }
 
 // The deleted_network backfill (the migration above): every network an App

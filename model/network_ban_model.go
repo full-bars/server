@@ -16,7 +16,9 @@ package model
 // One ban per network: the record is written once, and a ban of a banned
 // network changes nothing but removes any hosted proxy the network still
 // holds. Bans are recorded by the proxy hosts (proxy/proxy_device_ban.go) when
-// a hosted device of the network sends to SMTP's port 25.
+// a hosted device of the network sends to SMTP's port 25 again after the
+// network was warned (owner 2026-12-20: "Warn first, ban on repeat";
+// network_ban_warning_model.go).
 
 import (
 	"context"

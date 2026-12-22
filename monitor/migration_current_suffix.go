@@ -1269,6 +1269,8 @@ var migrationCurrentSuffixContracts = migrationCatalogValue(func() []snMainnetMi
 		// the usage archive's capture leaves no copy of a zero-byte snapshot,
 		// versioned by its position
 		[]snMainnetMigrationContract{providerUsageArchiveZeroByteSkipMigrationContract()},
+		// network ban warnings, versioned by its position
+		[]snMainnetMigrationContract{networkBanWarningMigrationContract()},
 	))
 })
 

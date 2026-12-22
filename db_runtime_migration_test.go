@@ -130,12 +130,13 @@ func TestMinimumRuntimeMigrationVersionExactPayerTail(t *testing.T) {
 // a new empty table every revoke of the api that ships with it writes and a
 // repeated revoke reads; the running release never names it, so it takes no
 // allowance. Then the Embed terms acceptance without an address, 1069
-// (embed_terms_acceptance_address_schema.go), and the usage archive's capture
+// (embed_terms_acceptance_address_schema.go), the usage archive's capture
 // that leaves no copy of a zero-byte snapshot, 1070
-// (db_provider_usage_archive.go). Binaries require the full head 1070.
+// (db_provider_usage_archive.go), and network ban warnings, 1071
+// (network_ban_warning_schema.go). Binaries require the full head 1071.
 func TestMinimumRuntimeMigrationVersionCurrentList(t *testing.T) {
-	if count, required := MigrationCount(), MinimumRuntimeMigrationVersion(); count != 1070 || required != 1070 {
-		t.Fatalf("%d migrations require head %d, want 1070 requiring 1070", count, required)
+	if count, required := MigrationCount(), MinimumRuntimeMigrationVersion(); count != 1071 || required != 1071 {
+		t.Fatalf("%d migrations require head %d, want 1071 requiring 1071", count, required)
 	}
 }
 
